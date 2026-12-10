@@ -139,6 +139,8 @@ static dma_channel_config dma_config1;
 static bool setup_done = false;
 static bool stable_done = false;
 static spdif_rx_pio_program_t* current_pg;
+static bool pio_program_loaded = false;
+static volatile bool running = false; // DMA channels and PIO state machine are claimed from spdif_rx_start() to spdif_rx_end()
 static int block_count;
 static uint64_t prev_time_us = 0;
 static uint32_t waiting_start_time_ms = 0;
@@ -368,7 +370,6 @@ static inline void _set_timer_after_by_ms(alarm_callback_t callback, uint32_t af
 static void _spdif_rx_capture_start()
 {
     // DMA0
-    dma_channel_claim(gcfg.dma_channel0);
     dma_config0 = dma_channel_get_default_config(gcfg.dma_channel0);
     channel_config_set_transfer_data_size(&dma_config0, DMA_SIZE_32);
     channel_config_set_read_increment(&dma_config0, false);
@@ -396,9 +397,9 @@ static void _spdif_rx_capture_start()
     dma_channel_start(gcfg.dma_channel0);
 
     // === PIO configuration ===
-    pio_sm_claim(spdif_rx_pio, gcfg.pio_sm);
     current_pg = &program_sets[SPDIF_RX_PIO_CAPTURE];
     current_pg->offset = pio_add_program(spdif_rx_pio, current_pg->program);
+    pio_program_loaded = true;
     spdif_rx_capture_program_init(
         spdif_rx_pio,
         gcfg.pio_sm,
@@ -417,24 +418,18 @@ static void _spdif_rx_common_end()
     dma_channel_abort(gcfg.dma_channel0);
     dma_channel_wait_for_finish_blocking(gcfg.dma_channel0);
     dma_irqn_acknowledge_channel(PICO_SPDIF_RX_DMA_IRQ, gcfg.dma_channel0);
-    if (dma_channel_is_claimed(gcfg.dma_channel0)) {
-        dma_channel_cleanup(gcfg.dma_channel0);
-        dma_channel_unclaim(gcfg.dma_channel0);
-    }
+    dma_channel_cleanup(gcfg.dma_channel0);
     dma_channel_abort(gcfg.dma_channel1);
     dma_channel_wait_for_finish_blocking(gcfg.dma_channel1);
     dma_irqn_acknowledge_channel(PICO_SPDIF_RX_DMA_IRQ, gcfg.dma_channel1);
-    if (dma_channel_is_claimed(gcfg.dma_channel1)) {
-        dma_channel_cleanup(gcfg.dma_channel1);
-        dma_channel_unclaim(gcfg.dma_channel1);
-    }
+    dma_channel_cleanup(gcfg.dma_channel1);
     pio_sm_set_enabled(spdif_rx_pio, gcfg.pio_sm, false);
     pio_sm_clear_fifos(spdif_rx_pio, gcfg.pio_sm);
     pio_sm_drain_tx_fifo(spdif_rx_pio, gcfg.pio_sm);
-    pio_remove_program(spdif_rx_pio, current_pg->program, current_pg->offset);
-    pio_clear_instruction_memory(spdif_rx_pio);
-    if (pio_sm_is_claimed(spdif_rx_pio, gcfg.pio_sm)) {
-        pio_sm_unclaim(spdif_rx_pio, gcfg.pio_sm);
+    // remove only own program: other libraries may have programs on the same PIO
+    if (pio_program_loaded) {
+        pio_remove_program(spdif_rx_pio, current_pg->program, current_pg->offset);
+        pio_program_loaded = false;
     }
 }
 
@@ -442,6 +437,9 @@ static int64_t _spdif_rx_capture_timeout(alarm_id_t id, void* user_data)
 {
     (void) id;
     (void) user_data;
+    if (!running) {
+        return 0;
+    }
 
     _clear_timer();
     _spdif_rx_common_end();
@@ -453,6 +451,9 @@ static int64_t _spdif_rx_capture_retry(alarm_id_t id, void* user_data)
 {
     (void) id;
     (void) user_data;
+    if (!running) {
+        return 0;
+    }
 
     _clear_timer();
     _spdif_rx_capture_start();
@@ -591,6 +592,9 @@ static int64_t _spdif_rx_decode_timeout(alarm_id_t id, void* user_data)
 {
     (void) id;
     (void) user_data;
+    if (!running) {
+        return 0;
+    }
 
     state = SPDIF_RX_STATE_NO_SIGNAL;
     if ((gcfg.flags & SPDIF_RX_FLAG_CALLBACKS) && on_lost_stable_func != NULL) {
@@ -619,8 +623,6 @@ static void _spdif_rx_decode_start(spdif_rx_samp_freq_t samp_freq, bool inverted
 
     // === DMA configuration ===
     __mem_fence_release();
-    dma_channel_claim(gcfg.dma_channel0);
-    dma_channel_claim(gcfg.dma_channel1);
 
     // DMA0
     dma_config0 = dma_channel_get_default_config(gcfg.dma_channel0);
@@ -670,11 +672,11 @@ static void _spdif_rx_decode_start(spdif_rx_samp_freq_t samp_freq, bool inverted
     dma_channel_start(gcfg.dma_channel0);
 
     // === PIO configuration ===
-    pio_sm_claim(spdif_rx_pio, gcfg.pio_sm);
     // PIO start
     spdif_rx_pio_program_id_t pio_program_id = _spdif_rx_get_decode_pio_promgam_id(samp_freq);
     current_pg = &program_sets[pio_program_id];
     current_pg->offset = pio_add_program(spdif_rx_pio, current_pg->program);
+    pio_program_loaded = true;
     _spdif_rx_program_init(
         spdif_rx_pio,
         gcfg.pio_sm,
@@ -689,18 +691,23 @@ static void _spdif_rx_decode_start(spdif_rx_samp_freq_t samp_freq, bool inverted
 // irq handler for DMA
 void __isr __time_critical_func(spdif_rx_dma_irq_handler)()
 {
-    _clear_timer(); // timeout must not happen while isr
+    if (!running) {
+        return; // the handler stays registered after spdif_rx_end() and the IRQ can be shared
+    }
     bool proc_dma0 = false;
     bool proc_dma1 = false;
-    uint64_t now_us = _micros();
-    uint32_t now_ms = _millis();
     if (dma_irqn_get_channel_status(PICO_SPDIF_RX_DMA_IRQ, gcfg.dma_channel0)) {
         dma_irqn_acknowledge_channel(PICO_SPDIF_RX_DMA_IRQ, gcfg.dma_channel0);
         proc_dma0 = true;
     } else if (dma_irqn_get_channel_status(PICO_SPDIF_RX_DMA_IRQ, gcfg.dma_channel1)) {
         dma_irqn_acknowledge_channel(PICO_SPDIF_RX_DMA_IRQ, gcfg.dma_channel1);
         proc_dma1 = true;
+    } else {
+        return; // interrupt of other channels sharing the IRQ
     }
+    _clear_timer(); // timeout must not happen while isr
+    uint64_t now_us = _micros();
+    uint32_t now_ms = _millis();
     // state transition in capture operation case
     if (state == SPDIF_RX_STATE_NO_SIGNAL) {
         spdif_rx_samp_freq_t samp_freq;
@@ -776,15 +783,31 @@ void __isr __time_critical_func(spdif_rx_dma_irq_handler)()
 
 void spdif_rx_start(const spdif_rx_config_t* config)
 {
+    spdif_rx_end(); // in case of restart without spdif_rx_end()
     state = SPDIF_RX_STATE_NO_SIGNAL;
     memmove(&gcfg, config, sizeof(spdif_rx_config_t)); // copy to gcfg
+    // claim resources once here (not at each capture / decode restart),
+    // so that other libraries cannot take them while restarting
+    dma_channel_claim(gcfg.dma_channel0);
+    dma_channel_claim(gcfg.dma_channel1);
+    pio_sm_claim(spdif_rx_pio, gcfg.pio_sm);
+    running = true;
     _spdif_rx_capture_retry(-1, NULL); // at first, call capture retry timeout target directly
 }
 
 void spdif_rx_end()
 {
-    _spdif_rx_common_end();
+    uint32_t save = save_and_disable_interrupts();
+    if (running) {
+        running = false;
+        _clear_timer();
+        _spdif_rx_common_end();
+        dma_channel_unclaim(gcfg.dma_channel0);
+        dma_channel_unclaim(gcfg.dma_channel1);
+        pio_sm_unclaim(spdif_rx_pio, gcfg.pio_sm);
+    }
     state = SPDIF_RX_STATE_NO_SIGNAL;
+    restore_interrupts(save);
 }
 
 void spdif_rx_set_callback_on_stable(void (*func)(spdif_rx_samp_freq_t samp_freq))

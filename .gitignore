@@ -3,3 +3,4 @@ build*/
 *.kvset
 CLAUDE.md
 .claude/
+_docs/
