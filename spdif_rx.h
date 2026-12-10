@@ -86,6 +86,8 @@ typedef enum _spdif_rx_state_t  {
 *
 * claims the DMA channels and the PIO state machine of the config until spdif_rx_end()
 * (restarts while receiving don't release them). Calling it again while started restarts with the new config.
+* It adds own shared handler to the DMA IRQ and enables the IRQ on the calling core:
+* call it from the core that runs the alarm pool of the config.
 *
 * @param[in] config configulation by spdif_rx_config_t
 */
@@ -95,6 +97,8 @@ void spdif_rx_start(const spdif_rx_config_t* config);
 * end S/PDIF receiver
 *
 * cancels the pending restart, stops DMA and PIO, removes own PIO program and unclaims the resources.
+* Then removes own DMA IRQ handler, and disables the IRQ if no other handler remains
+* (the handler is kept when called from an IRQ such as callbacks, and is reused by the next spdif_rx_start()).
 * Calling it while not started does nothing. Call it from the core that runs the alarm pool and the DMA IRQ.
 */
 void spdif_rx_end();
