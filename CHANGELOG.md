@@ -5,6 +5,10 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/)
 and this project adheres to [Semantic Versioning](http://semver.org/).
 
 ## [Unreleased]
+### Fixed
+* Keep the DMA channels and PIO state machine claimed from `spdif_rx_start()` to `spdif_rx_end()` and remove only own PIO program, so that other libraries using PIO / DMA do not conflict while receiving restarts
+* `spdif_rx_end()` cancels the pending restart, and repeated `spdif_rx_start()` / `spdif_rx_end()` calls no longer panic
+* Add own DMA IRQ handler even if other libraries already have shared handlers on the same IRQ, and do not disable the shared DMA IRQ while receiving restarts
 
 ## [v0.9.4] - 2026-10-18
 ### Changed

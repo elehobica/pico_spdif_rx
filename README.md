@@ -15,7 +15,7 @@
 ## Supported Board and Peripheral Devices
 * Raspberry Pi Pico (rp2040)
 * Raspberry Pi Pico 2 (rp2350)
-* S/PDIF Coaxial or TOSLINK Rx module (DLR1160 or equivalent)
+* S/PDIF Coaxial or TOSLINK Rx module (DLR2180 or equivalent)
 
 ## Pin Assignment & Connection
 ### S/PDIF Rx
